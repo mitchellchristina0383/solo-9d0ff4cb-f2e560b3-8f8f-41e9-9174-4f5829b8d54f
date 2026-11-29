@@ -13,6 +13,7 @@
       <p class="eyebrow">稳定性演练 / 有状态工作负载</p>
       <h1>StatefulSet 升级与撤回演练</h1>
       <p class="sub">
+        本实例 <code>{{ state.instance_id }}</code> ·
         StatefulSet <code>{{ state.statefulset }}</code> ·
         有序就绪 · 每实例独占 PVC ·
         倒序替换 {{ state.large_to_small | join(' → ') }}
@@ -28,7 +29,61 @@
 
   <div id="flash" class="flash" role="status" aria-live="polite" hidden></div>
 
-  <main id="app" data-version="{{ state.now }}">
+  <main id="app" data-version="{{ state.now }}" data-epoch="{{ state.epoch }}">
+    <section class="card handover-card">
+      <div class="card-head">
+        <h2>换班交接（现场包）</h2>
+        <span class="pill {{ 'ok' if state.handover_supported else 'bad' }}">
+          {{ '三副本交接可用' if state.handover_supported else '仅默认 3 副本支持交接' }}
+        </span>
+      </div>
+      <p class="hint">
+        现场包在同一时点打包 <strong>全部 Pod、各序号卷数据与本轮重建进度</strong>（含校验和）。
+        接班人在另一套演练页面导入后，从原序号与原步骤继续；接手成功会轮换命令纪元，
+        两套演练各自推进、操作与卷数据互不影响。
+      </p>
+      <div class="handover-grid">
+        <div class="handover-box">
+          <h3>1. 交班：下载现场包</h3>
+          <p class="tiny muted" id="handover-export-note">
+            建议在「拆旧待建」或「待就绪」步骤下载，包内状态即点击瞬间的一致快照。
+          </p>
+          <a class="btn primary" id="handover-export"
+             href="/api/handover/export"
+             {% if not state.handover_supported %}aria-disabled="true"{% endif %}>
+            下载现场包（JSON）
+          </a>
+        </div>
+        <div class="handover-box">
+          <h3>2. 接班：导入现场包</h3>
+          <form id="handover-import-form">
+            <label for="handover-file">选择现场包文件</label>
+            <input type="file" id="handover-file" name="package" accept="application/json,.json" required>
+            <button class="btn" type="submit" id="handover-import-btn"
+                    {% if not state.handover_supported %}disabled{% endif %}>
+              接手并继续
+            </button>
+          </form>
+          <p class="hint tiny" id="handover-import-note">
+            无效包或写盘失败时，本演练保留导入前的进度与卷数据。
+          </p>
+        </div>
+        <div class="handover-box">
+          <h3>当前交接状态</h3>
+          <div id="handover-status">
+            {% if state.handover %}
+              <p class="small">已接手自 <code>{{ state.handover.source_instance_id }}</code></p>
+              <p class="tiny muted">快照时点 {{ state.handover.captured_at }}</p>
+              <p class="tiny muted">导入时间 {{ state.handover.imported_at }}</p>
+            {% else %}
+              <p class="small muted">本演练尚未接手现场包。</p>
+            {% endif %}
+          </div>
+          <p class="tiny muted">命令纪元：<code id="handover-epoch">{{ state.epoch }}</code></p>
+        </div>
+      </div>
+    </section>
+
     <section class="grid">
       <section class="card control">
         <h2>发起升级</h2>

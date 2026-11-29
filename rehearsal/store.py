@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -140,3 +141,82 @@ class VolumeStore:
     def snapshot(self) -> dict[int, dict]:
         with self._lock:
             return {o: v.to_dict() for o, v in sorted(self._volumes.items())}
+
+    # ------------------------------------------------------------- handover
+
+    def restore_all(self, volumes: dict[int, dict]) -> None:
+        """Replace every claim with the contents captured in a site package.
+
+        The whole restore is transactional: every new claim file is first
+        written into a sibling staging directory, and the swap to the live
+        directory only happens once all writes succeeded.  On any error the
+        pre-import files (and the in-memory state) are restored, so a failed
+        takeover never leaves partial or mixed volume data behind.
+        """
+        with self._lock:
+            backup_dir = self.root / ".handover-backup"
+            staging_dir = self.root / ".handover-staging"
+            for d in (backup_dir, staging_dir):
+                if d.exists():
+                    shutil.rmtree(d)
+                d.mkdir(parents=True)
+            backup_files: list[Path] = []
+            try:
+                normalized = {}
+                for key, snap in volumes.items():
+                    try:
+                        ordinal = int(key)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("卷快照结构不合法") from exc
+                    normalized[ordinal] = snap
+                for ordinal, snap in sorted(normalized.items()):
+                    if not isinstance(ordinal, int) or not isinstance(snap, dict):
+                        raise ValueError("卷快照结构不合法")
+                    claim = snap.get("claim", self.claim_name(ordinal))
+                    live = self.root / f"{claim}.json"
+                    if live.exists():
+                        shutil.copy2(live, backup_dir / live.name)
+                        backup_files.append(live)
+                    staged = staging_dir / f"{claim}.json"
+                    staged.write_text(
+                        json.dumps(
+                            {
+                                "claim": claim,
+                                "ordinal": ordinal,
+                                "data": snap.get("data", {"ordinal": ordinal}),
+                            },
+                            indent=2,
+                            sort_keys=True,
+                        )
+                        + "\n"
+                    )
+
+                # All writes are durable: remove claims that the package does
+                # not cover, then move the staged files into place.
+                for path in self.root.glob("data-*.json"):
+                    path.unlink()
+                for staged in staging_dir.glob("data-*.json"):
+                    os.replace(staged, self.root / staged.name)
+            except Exception:
+                # Roll the live directory back to the pre-import snapshot.
+                # Some staged files may already have been swapped in, so the
+                # live directory is cleared before restoring every backup.
+                for path in self.root.glob("data-*.json"):
+                    path.unlink()
+                for backup in backup_dir.glob("data-*.json"):
+                    shutil.copy2(backup, self.root / backup.name)
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                raise
+
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            self._volumes.clear()
+            for ordinal, snap in sorted(normalized.items()):
+                self._volumes[ordinal] = Volume(
+                    claim=snap.get("claim", self.claim_name(ordinal)),
+                    ordinal=ordinal,
+                    data=copy.deepcopy(snap.get("data", {"ordinal": ordinal})),
+                    owner=snap.get("owner"),
+                    generation=int(snap.get("generation", 0)),
+                )

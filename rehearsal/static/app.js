@@ -6,6 +6,10 @@
 
   const state = { current: null, busy: false };
 
+  function currentEpoch() {
+    return state.current?.epoch || $("#app")?.dataset.epoch || null;
+  }
+
   function esc(value) {
     return String(value ?? "").replace(/[&<>"']/g, (c) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -17,22 +21,23 @@
     flash.className = `flash ${kind}`;
     flash.textContent = message;
     window.clearTimeout(notify._t);
-    notify._t = window.setTimeout(() => { flash.hidden = true; }, 7000);
+    notify._t = window.setTimeout(() => { flash.hidden = true; }, 9000);
   }
 
   async function api(path, payload) {
+    const body = Object.assign({ epoch: currentEpoch() }, payload || {});
     const res = await fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload || {}),
+      body: JSON.stringify(body),
     });
-    const body = await res.json().catch(() => ({}));
-    if (body.state) render(body.state);
-    if (!res.ok || !body.ok) {
-      notify("err", body.error || `请求失败（HTTP ${res.status}）`);
+    const json = await res.json().catch(() => ({}));
+    if (json.state) render(json.state);
+    if (!res.ok || !json.ok) {
+      notify("err", json.error || `请求失败（HTTP ${res.status}）`);
       return null;
     }
-    return body.state;
+    return json.state;
   }
 
   function activeRollout() {
@@ -222,6 +227,7 @@
     renderRollout();
     renderPods();
     renderLists();
+    renderHandover();
     syncButtons();
   }
 
@@ -248,7 +254,7 @@
       fetch(`/api/pods/${ordinal}/ready`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ uid, rollout_id: rid }),
+        body: JSON.stringify({ uid, rollout_id: rid, epoch: currentEpoch() }),
       }).then(async (res) => {
         const body = await res.json().catch(() => ({}));
         if (body.state) render(body.state);
@@ -267,6 +273,79 @@
     action("upgrade", { image, pause_between: pause }).then((s) => {
       if (s) notify("ok", `升级已发起，等待序号 ${s.rollout.current} 就绪`);
     });
+  });
+
+  function renderHandover() {
+    const s = state.current;
+    if (!s) return;
+    const epochEl = $("#handover-epoch");
+    if (epochEl) epochEl.textContent = s.epoch;
+    const status = $("#handover-status");
+    if (status) {
+      status.innerHTML = s.handover
+        ? `<p class="small">已接手自 <code>${esc(s.handover.source_instance_id)}</code></p>
+           <p class="tiny muted">快照时点 ${esc(s.handover.captured_at)}</p>
+           <p class="tiny muted">导入时间 ${esc(s.handover.imported_at)}</p>`
+        : `<p class="small muted">本演练尚未接手现场包。</p>`;
+    }
+    const exportLink = $("#handover-export");
+    if (exportLink) {
+      if (s.handover_supported) {
+        exportLink.classList.remove("disabled");
+        exportLink.removeAttribute("aria-disabled");
+        exportLink.href = "/api/handover/export";
+      } else {
+        exportLink.classList.add("disabled");
+        exportLink.setAttribute("aria-disabled", "true");
+        exportLink.removeAttribute("href");
+      }
+    }
+    const importBtn = $("#handover-import-btn");
+    if (importBtn) importBtn.disabled = !s.handover_supported || state.busy;
+  }
+
+  $("#handover-export")?.addEventListener("click", (ev) => {
+    const s = state.current;
+    if (!s?.handover_supported) {
+      ev.preventDefault();
+      notify("err", "现场包交接仅支持默认 3 个副本的演练");
+    }
+  });
+
+  $("#handover-import-form")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fileInput = $("#handover-file");
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      notify("err", "请先选择现场包文件");
+      return;
+    }
+    if (!window.confirm(
+      `导入「${file.name}」将以现场包替换本演练的 Pod、卷数据与重建进度，确定接手吗？`
+    )) return;
+    const form = new FormData();
+    form.append("package", file);
+    form.append("epoch", currentEpoch() || "");
+    state.busy = true;
+    document.querySelectorAll("button[data-action]").forEach((b) => (b.disabled = true));
+    try {
+      const res = await fetch("/api/handover/import", { method: "POST", body: form });
+      const body = await res.json().catch(() => ({}));
+      if (body.state) render(body.state);
+      if (!res.ok || !body.ok) {
+        notify("err", `接手失败，已保留导入前进度与卷数据：${body.error || `HTTP ${res.status}`}`);
+      } else {
+        notify("ok", "接手成功：已从现场包记录的原序号与步骤继续；旧页面请求已失效");
+        fileInput.value = "";
+      }
+    } catch (err) {
+      notify("err", `接手请求失败：${err}`);
+    } finally {
+      state.busy = false;
+      document.querySelectorAll("button[data-action]").forEach((b) => (b.disabled = false));
+      syncButtons();
+      renderHandover();
+    }
   });
 
   // Poll so the page stays accurate if another operator (or a scripted POD)

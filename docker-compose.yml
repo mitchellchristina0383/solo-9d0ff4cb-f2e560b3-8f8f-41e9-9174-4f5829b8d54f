@@ -1,18 +1,45 @@
 services:
-  rehearsal:
+  # 源演练（交班方）：http://localhost:8080
+  rehearsal-a:
     build: .
     image: statefulset-rehearsal:latest
-    container_name: statefulset-drill
+    container_name: statefulset-drill-a
     ports:
       - "8080:8080"
     environment:
+      INSTANCE_ID: rehearsal-a
       STATEFULSET: payments
       REPLICAS: "3"
       STABLE_IMAGE: registry.example.com/payments-api:1.4.2
       VOLUME_ROOT: /data/volumes
       PORT: "8080"
     volumes:
-      - volumes:/data/volumes
+      - volumes-a:/data/volumes
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  # 目标演练（接班方）：http://localhost:8081
+  # 独立容器、独立命名卷；现场包通过网页导入，两套演练的操作与卷数据互不影响。
+  rehearsal-b:
+    build: .
+    image: statefulset-rehearsal:latest
+    container_name: statefulset-drill-b
+    ports:
+      - "8081:8080"
+    environment:
+      INSTANCE_ID: rehearsal-b
+      STATEFULSET: payments
+      REPLICAS: "3"
+      STABLE_IMAGE: registry.example.com/payments-api:1.4.2
+      VOLUME_ROOT: /data/volumes
+      PORT: "8080"
+    volumes:
+      - volumes-b:/data/volumes
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
       interval: 10s
@@ -22,4 +49,5 @@ services:
     restart: unless-stopped
 
 volumes:
-  volumes:
+  volumes-a:
+  volumes-b:

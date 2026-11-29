@@ -19,17 +19,24 @@ The model mirrors the important semantics of a StatefulSet with
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
+import sys
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from . import handover
 from .store import VolumeStore
 
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:@]{0,199}$")
 
 ACTIVE_PHASES = {"in_progress", "paused"}
+
+# Handover (site-package export/import) is supported for the documented
+# default topology only.
+HANDOVER_REPLICAS = handover.HANDOVER_REPLICAS
 
 
 class RehearsalError(Exception):
@@ -70,6 +77,7 @@ class Pod:
             "ready": self.ready,
             "created_at": self.created_at,
             "ready_at": self.ready_at,
+            "terminated_at": self.terminated_at,
             "can_report_ready": can_report_ready,
         }
 
@@ -148,10 +156,12 @@ class RehearsalController:
         statefulset: str = "payments",
         stable_image: str = "registry.example.com/payments-api:1.4.2",
         image_choices: list[str] | None = None,
+        instance_id: str = "rehearsal-local",
     ):
         self.replicas = replicas
         self.statefulset = statefulset
         self.stable_image = stable_image
+        self.instance_id = instance_id
         self.image_choices = image_choices or [
             stable_image,
             "registry.example.com/payments-api:1.5.0-rc3",
@@ -168,6 +178,12 @@ class RehearsalController:
         self.history: list[dict] = []
         self.events: list[dict] = []
         self.started_at = _now()
+        # Command epoch: every rendered page embeds the current epoch and must
+        # echo it on mutating requests.  A successful takeover rotates the
+        # epoch, so pages opened (or packages downloaded) before import can
+        # never drive the post-handover rehearsal.
+        self.epoch = self._new_epoch()
+        self.handover: dict | None = None
         # Preserve volume contents across container restarts; only seed keys
         # that are absent so the per-ordinal sample data survives a restart.
         self.reset(wipe_volumes=False, log=False)
@@ -194,6 +210,23 @@ class RehearsalController:
     def _new_uid(self, ordinal: int) -> str:
         return f"{self.statefulset}-{ordinal}-{secrets.token_hex(4)}"
 
+    @staticmethod
+    def _new_epoch() -> str:
+        return secrets.token_hex(8)
+
+    def _check_epoch(self, epoch: str | None) -> None:
+        """Reject commands rendered by a stale page.
+
+        A missing epoch is allowed so non-browser callers and older clients
+        keep working; an epoch that does not match the current one is a stale
+        page and is refused without touching any state.
+        """
+        if epoch is not None and epoch != self.epoch:
+            raise RehearsalError(
+                "请求来自交接前的旧页面（命令纪元已失效），不能推进当前演练",
+                409,
+            )
+
     def _new_revision(self, image: str) -> str:
         self.revision_seq += 1
         tag = image.rsplit(":", 1)[-1] if ":" in image else image
@@ -213,8 +246,10 @@ class RehearsalController:
         if len(self.events) > 250:
             del self.events[: len(self.events) - 250]
 
-    def reset(self, *, wipe_volumes: bool = True, log: bool = True) -> None:
+    def reset(self, *, wipe_volumes: bool = True, log: bool = True,
+              epoch: str | None = None) -> None:
         with self._lock:
+            self._check_epoch(epoch)
             if wipe_volumes:
                 self.store.reset()
             self._seed_volumes()
@@ -225,6 +260,8 @@ class RehearsalController:
             self.baseline_image = None
             self.revision_seq = 0
             self.events = []
+            self.handover = None
+            self.epoch = self._new_epoch()
             for ordinal in range(self.replicas):
                 pod = self._make_pod(ordinal, self.stable_image, "baseline", ready=True)
                 self.pods[ordinal] = pod
@@ -261,8 +298,10 @@ class RehearsalController:
 
     # ------------------------------------------------------------- operations
 
-    def start_upgrade(self, image: str, *, pause_between: bool = False) -> dict:
+    def start_upgrade(self, image: str, *, pause_between: bool = False,
+                      epoch: str | None = None) -> dict:
         with self._lock:
+            self._check_epoch(epoch)
             image = (image or "").strip()
             if not IMAGE_RE.match(image):
                 raise RehearsalError("目标镜像格式不合法", 400)
@@ -301,8 +340,10 @@ class RehearsalController:
             self._begin_ordinal(rollout, rollout.remaining[0])
             return self.state()
 
-    def start_rollback(self, *, expected_rollout_id: int | None = None) -> dict:
+    def start_rollback(self, *, expected_rollout_id: int | None = None,
+                       epoch: str | None = None) -> dict:
         with self._lock:
+            self._check_epoch(epoch)
             if self.rollout and self.rollout.active and expected_rollout_id is not None:
                 if self.rollout.id != expected_rollout_id:
                     raise RehearsalError("回滚请求已过期：活动操作已变化", 409)
@@ -363,8 +404,10 @@ class RehearsalController:
             self._begin_ordinal(rollout, rollout.remaining[0])
             return self.state()
 
-    def continue_rollout(self, *, rollout_id: int | None = None) -> dict:
+    def continue_rollout(self, *, rollout_id: int | None = None,
+                         epoch: str | None = None) -> dict:
         with self._lock:
+            self._check_epoch(epoch)
             rollout = self._require_active(rollout_id)
             if rollout.stage != "awaiting_create" or rollout.current is None:
                 raise RehearsalError("当前没有停在“拆旧/建新之间”的步骤", 409)
@@ -374,8 +417,10 @@ class RehearsalController:
             self._create_current(rollout)
             return self.state()
 
-    def set_pause(self, enabled: bool, *, rollout_id: int | None = None) -> dict:
+    def set_pause(self, enabled: bool, *, rollout_id: int | None = None,
+                  epoch: str | None = None) -> dict:
         with self._lock:
+            self._check_epoch(epoch)
             rollout = self._require_active(rollout_id)
             rollout.pause_between = bool(enabled)
             self._log(
@@ -384,8 +429,10 @@ class RehearsalController:
             )
             return self.state()
 
-    def report_ready(self, ordinal: int, uid: str, *, rollout_id: int | None = None) -> dict:
+    def report_ready(self, ordinal: int, uid: str, *, rollout_id: int | None = None,
+                     epoch: str | None = None) -> dict:
         with self._lock:
+            self._check_epoch(epoch)
             pod = self.pods.get(ordinal)
             if pod is None or not uid or pod.uid != uid:
                 raise RehearsalError(
@@ -537,6 +584,191 @@ class RehearsalController:
         if len(self.history) > 20:
             del self.history[: len(self.history) - 20]
 
+    # ------------------------------------------------------------- handover
+
+    @property
+    def handover_supported(self) -> bool:
+        return self.replicas == HANDOVER_REPLICAS
+
+    def _require_handover_supported(self) -> None:
+        if not self.handover_supported:
+            raise RehearsalError(
+                f"现场包交接仅支持默认 {HANDOVER_REPLICAS} 个副本的演练"
+                f"（当前为 {self.replicas} 个）",
+                409,
+            )
+
+    def export_handover(self) -> dict:
+        """Capture one point-in-time package: pods, volumes and rollout share
+        a single snapshot taken under the controller lock."""
+        with self._lock:
+            self._require_handover_supported()
+            captured_at = _now()
+            payload = {
+                "replicas": self.replicas,
+                "statefulset": self.statefulset,
+                "stable_image": self.stable_image,
+                "baseline_image": self.baseline_image,
+                "rollout_seq": self.rollout_seq,
+                "revision_seq": self.revision_seq,
+                "pods": [self.pods[o].to_dict() for o in sorted(self.pods)],
+                "volumes": {str(o): v for o, v in self.store.snapshot().items()},
+                "rollout": self.rollout.to_dict() if self.rollout else None,
+                "history": [dict(h) for h in self.history],
+                "events": [dict(e) for e in self.events],
+            }
+            package = handover.build_package(
+                captured_at=captured_at,
+                source={
+                    "instance_id": self.instance_id,
+                    "statefulset": self.statefulset,
+                    "replicas": self.replicas,
+                },
+                payload=payload,
+            )
+            self._log(
+                f"已生成现场包（时点 {captured_at}）：包含 {len(payload['pods'])} 个 Pod、"
+                f"{len(payload['volumes'])} 个卷与当前重建进度",
+            )
+            return package
+
+    def import_handover(self, raw, *, epoch: str | None = None) -> dict:
+        """Take over a rehearsal from a site package.
+
+        The package is fully validated and the volume files are staged before
+        any live state changes.  On failure the target keeps its pre-import
+        progress, epoch and volume data; on success the epoch is rotated so
+        every pre-import page becomes stale immediately.
+        """
+        with self._lock:
+            self._check_epoch(epoch)
+            self._require_handover_supported()
+            try:
+                payload = handover.parse_package(raw)
+                doc = raw if isinstance(raw, dict) else json.loads(raw)
+            except handover.HandoverError as exc:
+                raise RehearsalError(str(exc), 400) from exc
+            except (TypeError, ValueError) as exc:
+                raise RehearsalError(f"现场包无法解析：{exc}", 400) from exc
+
+            if payload["statefulset"] != self.statefulset:
+                raise RehearsalError(
+                    f"现场包 StatefulSet（{payload['statefulset']}）与本演练"
+                    f"（{self.statefulset}）不一致，拒绝导入",
+                    400,
+                )
+            if payload["stable_image"] != self.stable_image:
+                raise RehearsalError("现场包基线镜像与本演练不一致，拒绝导入", 400)
+
+            source = doc.get("source", {})
+            source_id = source.get("instance_id", "unknown")
+            captured_at = doc.get("captured_at", _now())
+
+            # Keep a full in-memory backup so that any failure *after* the
+            # durable swap can restore the exact pre-import progress.  The
+            # volume store rolls its own files back on a write failure.
+            backup = {
+                "pods": dict(self.pods),
+                "retired": list(self.retired),
+                "rollout": self.rollout,
+                "baseline_image": self.baseline_image,
+                "rollout_seq": self.rollout_seq,
+                "revision_seq": self.revision_seq,
+                "history": list(self.history),
+                "events": list(self.events),
+                "handover": self.handover,
+                "epoch": self.epoch,
+            }
+            try:
+                # Stage the durable volume replacement first; restore_all rolls
+                # the files back itself on any write error.
+                self.store.restore_all(payload["volumes"])
+                self.pods = {
+                    p["ordinal"]: Pod(
+                        uid=p["uid"],
+                        name=p["name"],
+                        ordinal=p["ordinal"],
+                        image=p["image"],
+                        revision=p["revision"],
+                        created_at=p["created_at"],
+                        ready=p["ready"],
+                        ready_at=p["ready_at"],
+                        terminated_at=p["terminated_at"],
+                    )
+                    for p in payload["pods"]
+                }
+                self.retired = []
+                raw_rollout = payload["rollout"]
+                if raw_rollout is None:
+                    self.rollout = None
+                else:
+                    self.rollout = Rollout(
+                        id=raw_rollout["id"],
+                        kind=raw_rollout["kind"],
+                        target_image=raw_rollout["target_image"],
+                        from_image=raw_rollout["from_image"],
+                        targets=list(raw_rollout["targets"]),
+                        pause_between=raw_rollout["pause_between"],
+                        started_at=raw_rollout["started_at"],
+                        phase=raw_rollout["phase"],
+                        stage=raw_rollout["stage"],
+                        current=raw_rollout["current"],
+                        awaiting_uid=raw_rollout["awaiting_uid"],
+                        remaining=list(raw_rollout["remaining"]),
+                        completed=list(raw_rollout["completed"]),
+                        finished_at=raw_rollout["finished_at"],
+                    )
+                self.baseline_image = payload["baseline_image"]
+                self.rollout_seq = payload["rollout_seq"]
+                self.revision_seq = payload["revision_seq"]
+                self.history = [dict(h) for h in payload["history"][-20:]]
+                self.handover = {
+                    "source_instance_id": source_id,
+                    "captured_at": captured_at,
+                    "imported_at": _now(),
+                }
+                self.events = [dict(e) for e in payload["events"][-200:]]
+                issues = self._assert_volume_ownership()
+                if issues:
+                    raise RehearsalError("导入后卷独占校验失败：" + "；".join(issues), 400)
+                # Rotate last: any page rendered before this point now carries
+                # an expired epoch and cannot drive the taken-over rehearsal.
+                self.epoch = self._new_epoch()
+                self._log(
+                    f"已接手来自 {source_id} 的现场包（快照时点 {captured_at}）："
+                    "从原序号与步骤继续；命令纪元已轮换，旧页面请求一律拒绝",
+                    level="success",
+                )
+                if self.rollout and self.rollout.active:
+                    r = self.rollout
+                    if r.stage == "awaiting_create":
+                        self._log(
+                            f"接手时序号 {r.current} 旧 Pod 已拆除、卷未挂载，等待继续建新",
+                            level="warn", ordinal=r.current,
+                        )
+                    else:
+                        self._log(
+                            f"接手时序号 {r.current} 新 Pod 已建、等待就绪回报",
+                            level="warn", ordinal=r.current,
+                            uid=r.awaiting_uid,
+                        )
+            except Exception:
+                # Restore the exact pre-import in-memory progress and epoch.
+                self.pods = backup["pods"]
+                self.retired = backup["retired"]
+                self.rollout = backup["rollout"]
+                self.baseline_image = backup["baseline_image"]
+                self.rollout_seq = backup["rollout_seq"]
+                self.revision_seq = backup["revision_seq"]
+                self.history = backup["history"]
+                self.events = backup["events"]
+                self.handover = backup["handover"]
+                self.epoch = backup["epoch"]
+                if isinstance(handover_exc := sys.exc_info()[1], RehearsalError):
+                    raise
+                raise RehearsalError("接手写盘失败：已保留导入前的进度和卷数据", 500)
+            return self.state()
+
     # --------------------------------------------------------------- reporting
 
     def _assert_volume_ownership(self) -> list[str]:
@@ -590,6 +822,10 @@ class RehearsalController:
                 "replicas": self.replicas,
                 "stable_image": self.stable_image,
                 "baseline_image": self.baseline_image,
+                "instance_id": self.instance_id,
+                "epoch": self.epoch,
+                "handover_supported": self.handover_supported,
+                "handover": dict(self.handover) if self.handover else None,
                 "images": list(self.image_choices),
                 "pods": pods,
                 "rollout": self.rollout.to_dict() if self.rollout else None,
